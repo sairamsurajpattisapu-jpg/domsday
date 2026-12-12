@@ -29,7 +29,7 @@ declare module "next-auth" {
 }
 
 export const { handlers, signIn, signOut, auth } = NextAuth({
-  session: { strategy: "jwt" },
+  session: { strategy: "jwt", maxAge: 60 * 60 * 12 },
   pages: {
     signIn: "/login",
   },
@@ -85,7 +85,8 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
               });
             }
           } catch {
-            // DB may not be connected in local preview
+            // Authentication must fail closed when durable identity storage is unavailable.
+            return null;
           }
         }
 
@@ -111,12 +112,8 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
             role: user.role as UserRole,
           };
         } catch {
-          return {
-            id: `phone_${Buffer.from(phone).toString("hex")}`,
-            name: name || `Multiverse Guest ${phone.slice(-4)}`,
-            phone,
-            role: "USER" as UserRole,
-          };
+          // Never mint an unauditable production identity when the database is down.
+          return null;
         }
       },
     }),
@@ -148,19 +145,6 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
             role: user.role as UserRole,
           };
         } catch {
-          // Local demo fallback only in non-production when DB is unavailable
-          if (
-            process.env.NODE_ENV !== "production" &&
-            email === "admin@xyzmultiverse.com" &&
-            password === "DoomsdayAdmin!2026"
-          ) {
-            return {
-              id: "demo-admin-id",
-              name: "Organiser Admin",
-              email,
-              role: "ADMIN" as UserRole,
-            };
-          }
           return null;
         }
       },

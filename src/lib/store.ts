@@ -9,14 +9,9 @@ import {
   generateNonce,
   generateOpaqueAdmissionToken,
   generateTicketCode,
-  signTicketPayload,
 } from "@/lib/ticket-crypto";
 import { normalizeAttendeeName } from "@/lib/attendee-validation";
-import {
-  acquireSeatLocks,
-  releaseSeatLocks,
-  SEAT_LOCK_TTL_SECONDS,
-} from "@/lib/redis";
+import { SEAT_LOCK_TTL_SECONDS } from "@/lib/redis";
 import { sendWhatsAppTicketPackage } from "@/lib/whatsapp";
 import { BRAND_CONFIG } from "@/config/brand";
 
@@ -324,6 +319,57 @@ interface RuntimeState {
 
 const RUNTIME_SCHEMA_VERSION = "v5_dual_pass_whatsapp_antifraud";
 
+type PersistedSeatMap = SeatDefinition[] | {
+  seats?: SeatDefinition[];
+  blockedSeats?: string[];
+  unallocatedSeats?: string[];
+};
+
+function toCatalogEvent(e: {
+  id: string; slug: string; title: string; subtitle: string | null; category: string;
+  language: string; durationMin: number; rating: string; releaseDate: Date;
+  status: "NOW_SHOWING" | "COMING_SOON" | "ARCHIVED"; isFeatured: boolean;
+  posterUrl: string; bannerUrl: string; trailerUrl: string | null; synopsis: string;
+  castJson: unknown; tags: string[];
+}): CatalogEvent {
+  return { id: e.id, slug: e.slug, title: e.title, subtitle: e.subtitle,
+    category: e.category, language: e.language, durationMin: e.durationMin,
+    rating: e.rating, releaseDate: e.releaseDate.toISOString(), status: e.status,
+    isFeatured: e.isFeatured, isFanShow: e.category.toLowerCase().includes("fan show"),
+    posterUrl: e.posterUrl, bannerUrl: e.bannerUrl, trailerUrl: e.trailerUrl,
+    synopsis: e.synopsis, cast: Array.isArray(e.castJson) ? e.castJson as CatalogEvent["cast"] : [], tags: e.tags };
+}
+
+function unpackSeatMap(value: unknown): { seats: SeatDefinition[]; blockedSeats: string[]; unallocatedSeats: string[] } {
+  const map = value as PersistedSeatMap;
+  if (Array.isArray(map)) return { seats: map, blockedSeats: [], unallocatedSeats: [] };
+  return { seats: Array.isArray(map?.seats) ? map.seats : [], blockedSeats: map?.blockedSeats ?? [], unallocatedSeats: map?.unallocatedSeats ?? [] };
+}
+
+function toCatalogShow(show: { id: string; eventId: string; screenId: string; startTime: Date; basePrice: number; vipPrice: number; reclinerPrice: number; published: boolean; screen: { name: string; format: string; seatMapJson: unknown; venue: { name: string; city: string } } }): CatalogShow {
+  const layout = unpackSeatMap(show.screen.seatMapJson);
+  return { id: show.id, eventId: show.eventId, screenId: show.screenId,
+    venueName: show.screen.venue.name, venueCity: show.screen.venue.city,
+    screenName: show.screen.name, format: show.screen.format,
+    startTime: show.startTime.toISOString(), basePrice: show.basePrice,
+    vipPrice: show.vipPrice, reclinerPrice: show.reclinerPrice,
+    firstClassPrice: show.vipPrice, secondClassPrice: show.basePrice,
+    published: show.published, blockedSeats: layout.blockedSeats,
+    unallocatedSeats: layout.unallocatedSeats, seatMap: layout.seats };
+}
+
+function toRuntimeLock(lock: { id: string; showId: string; userId: string | null; sessionId: string; seatsJson: unknown; purchaserName: string | null; purchaserPhone: string | null; purchaserEmail: string | null; totalAmount: number; expiresAt: Date; status: RuntimeLock["status"]; attendees: { seatLabel: string; attendeeName: string }[] }): RuntimeLock {
+  const seats = Array.isArray(lock.seatsJson) ? lock.seatsJson as RuntimeLock["seats"] : [];
+  const attendeesBySeat = Object.fromEntries(lock.attendees.map((a) => [a.seatLabel, a.attendeeName]));
+  const convenienceFee = Math.round(lock.totalAmount * .05);
+  const taxAmount = Math.round(convenienceFee * .18);
+  return { id: lock.id, showId: lock.showId, userId: lock.userId, sessionId: lock.sessionId, seats,
+    purchaserName: lock.purchaserName ?? undefined, purchaserPhone: lock.purchaserPhone ?? undefined,
+    purchaserEmail: lock.purchaserEmail ?? undefined, attendeesBySeat, totalAmount: lock.totalAmount,
+    convenienceFee, taxAmount, grandTotal: lock.totalAmount + convenienceFee + taxAmount,
+    expiresAt: lock.expiresAt.toISOString(), status: lock.status };
+}
+
 const globalForStore = globalThis as unknown as {
   __doomsdayRuntimeState?: RuntimeState;
   __doomsdayRuntimeStateVersion?: string;
@@ -383,39 +429,9 @@ export async function listEvents(filters?: {
   fanShowsOnly?: boolean;
   includeArchived?: boolean;
 }): Promise<CatalogEvent[]> {
-  const state = getRuntimeState();
-  let items = state.events;
-
-  try {
-    const dbEvents = await prisma.event.findMany({
-      orderBy: [{ isFeatured: "desc" }, { releaseDate: "asc" }],
-    });
-    if (dbEvents.length > 0) {
-      items = dbEvents.map((e) => ({
-        id: e.id,
-        slug: e.slug,
-        title: e.title,
-        subtitle: e.subtitle,
-        category: e.category,
-        language: e.language,
-        durationMin: e.durationMin,
-        rating: e.rating,
-        releaseDate: e.releaseDate.toISOString(),
-        status: e.status,
-        isFeatured: e.isFeatured,
-        posterUrl: e.posterUrl,
-        bannerUrl: e.bannerUrl,
-        trailerUrl: e.trailerUrl,
-        synopsis: e.synopsis,
-        cast: Array.isArray(e.castJson)
-          ? (e.castJson as { name: string; role: string }[])
-          : [],
-        tags: e.tags,
-      }));
-    }
-  } catch {
-    // Fallback to in-memory store when DB is not connected
-  }
+  let items = (await prisma.event.findMany({
+    orderBy: [{ isFeatured: "desc" }, { releaseDate: "asc" }],
+  })).map(toCatalogEvent);
 
   if (!filters?.includeArchived) {
     items = items.filter((e) => e.status !== "ARCHIVED");
@@ -448,14 +464,7 @@ export async function listEvents(filters?: {
   }
   if (filters?.venue && filters.venue !== "ALL") {
     const matchingEventIds = new Set(
-      state.shows
-        .filter(
-          (s) =>
-            s.published &&
-            (s.venueName.toLowerCase().includes(filters.venue!.toLowerCase()) ||
-              s.venueCity.toLowerCase().includes(filters.venue!.toLowerCase()))
-        )
-        .map((s) => s.eventId)
+      (await listAllShows(true)).filter((s) => s.venueName.toLowerCase().includes(filters.venue!.toLowerCase()) || s.venueCity.toLowerCase().includes(filters.venue!.toLowerCase())).map((s) => s.eventId)
     );
     items = items.filter(
       (e) =>
@@ -468,9 +477,7 @@ export async function listEvents(filters?: {
   }
   if (filters?.date) {
     const matchingEventIds = new Set(
-      state.shows
-        .filter((s) => s.published && s.startTime.startsWith(filters.date!))
-        .map((s) => s.eventId)
+      (await listAllShows(true)).filter((s) => s.startTime.startsWith(filters.date!)).map((s) => s.eventId)
     );
     items = items.filter((e) => matchingEventIds.has(e.id));
   }
@@ -482,61 +489,44 @@ export async function getEventBySlug(slug: string): Promise<{
   event: CatalogEvent | null;
   shows: CatalogShow[];
 }> {
-  const events = await listEvents({ includeArchived: false });
-  const event = events.find((e) => e.slug === slug) ?? null;
+  const record = await prisma.event.findUnique({ where: { slug } });
+  const event = record && record.status !== "ARCHIVED" ? toCatalogEvent(record) : null;
   if (!event) return { event: null, shows: [] };
 
-  const state = getRuntimeState();
-  const shows = state.shows.filter((s) => s.eventId === event.id && s.published);
+  const now = new Date();
+  const shows = (await prisma.show.findMany({ where: { eventId: event.id, published: true, status: "SCHEDULED", AND: [{ OR: [{ bookingOpenAt: null }, { bookingOpenAt: { lte: now } }] }, { OR: [{ bookingCloseAt: null }, { bookingCloseAt: { gt: now } }] }] }, include: { screen: { include: { venue: true } } }, orderBy: { startTime: "asc" } })).map(toCatalogShow);
   return { event, shows };
 }
 
 export async function upsertAdminEvent(input: CatalogEvent): Promise<CatalogEvent> {
-  const state = getRuntimeState();
-  if (input.isFeatured) {
-    for (const ev of state.events) {
-      ev.isFeatured = false;
-    }
-  }
-  const idx = state.events.findIndex((e) => e.id === input.id);
-  if (idx >= 0) {
-    state.events[idx] = input;
-  } else {
-    state.events.unshift(input);
-  }
-  return input;
+  const data = { slug: input.slug, title: input.title, subtitle: input.subtitle, category: input.category, language: input.language, durationMin: input.durationMin ?? 0, rating: input.rating ?? "TBA", releaseDate: new Date(input.releaseDate ?? Date.now()), status: input.status, isFeatured: input.isFeatured, posterUrl: input.posterUrl ?? "", bannerUrl: input.bannerUrl ?? "", trailerUrl: input.trailerUrl, synopsis: input.synopsis, castJson: input.cast, tags: input.tags };
+  const event = await prisma.$transaction(async (tx) => {
+    if (input.isFeatured) await tx.event.updateMany({ data: { isFeatured: false } });
+    return tx.event.upsert({ where: { id: input.id }, update: data, create: { id: input.id, ...data } });
+  });
+  return toCatalogEvent(event);
 }
 
 export async function deleteAdminEvent(id: string): Promise<boolean> {
-  const state = getRuntimeState();
-  const before = state.events.length;
-  state.events = state.events.filter((e) => e.id !== id);
-  return state.events.length < before;
+  const result = await prisma.event.deleteMany({ where: { id } });
+  return result.count > 0;
 }
 
 export async function listAllShows(publishedOnly = true): Promise<CatalogShow[]> {
-  const state = getRuntimeState();
-  return publishedOnly
-    ? state.shows.filter((s) => s.published)
-    : [...state.shows];
+  const shows = await prisma.show.findMany({ where: publishedOnly ? { published: true, status: "SCHEDULED" } : undefined, include: { screen: { include: { venue: true } } }, orderBy: { startTime: "asc" } });
+  return shows.map(toCatalogShow);
 }
 
 export async function upsertAdminShow(show: CatalogShow): Promise<CatalogShow> {
-  const state = getRuntimeState();
-  const idx = state.shows.findIndex((s) => s.id === show.id);
-  if (idx >= 0) {
-    state.shows[idx] = show;
-  } else {
-    state.shows.push(show);
-  }
-  return show;
+  const seatMapJson = JSON.parse(JSON.stringify({ seats: show.seatMap, blockedSeats: show.blockedSeats ?? [], unallocatedSeats: show.unallocatedSeats ?? [] }));
+  const screen = await prisma.screen.upsert({ where: { id: show.screenId }, update: { name: show.screenName, format: show.format, seatMapJson }, create: { id: show.screenId, venue: { connectOrCreate: { where: { id: `venue_${show.screenId}` }, create: { id: `venue_${show.screenId}`, name: show.venueName, city: show.venueCity, address: show.venueCity } } }, name: show.screenName, format: show.format, seatMapJson } });
+  const result = await prisma.show.upsert({ where: { id: show.id }, update: { eventId: show.eventId, screenId: screen.id, startTime: new Date(show.startTime), basePrice: show.basePrice, vipPrice: show.vipPrice, reclinerPrice: show.reclinerPrice, published: show.published }, create: { id: show.id, eventId: show.eventId, screenId: screen.id, startTime: new Date(show.startTime), basePrice: show.basePrice, vipPrice: show.vipPrice, reclinerPrice: show.reclinerPrice, published: show.published }, include: { screen: { include: { venue: true } } } });
+  return toCatalogShow(result);
 }
 
 export async function deleteAdminShow(id: string): Promise<boolean> {
-  const state = getRuntimeState();
-  const before = state.shows.length;
-  state.shows = state.shows.filter((s) => s.id !== id);
-  return state.shows.length < before;
+  const result = await prisma.show.deleteMany({ where: { id } });
+  return result.count > 0;
 }
 
 export async function listPromotions(): Promise<CatalogPromotion[]> {
@@ -552,8 +542,8 @@ export async function getShowWithSeats(showId: string): Promise<{
   blockedSeats: string[];
   unallocatedSeats: string[];
 }> {
-  const state = getRuntimeState();
-  const show = state.shows.find((s) => s.id === showId && s.published) ?? null;
+  const record = await prisma.show.findFirst({ where: { id: showId, published: true, status: "SCHEDULED" }, include: { event: true, screen: { include: { venue: true } } } });
+  const show = record ? toCatalogShow(record) : null;
   if (!show) {
     return {
       show: null,
@@ -564,31 +554,21 @@ export async function getShowWithSeats(showId: string): Promise<{
       unallocatedSeats: [],
     };
   }
-  const event = state.events.find((e) => e.id === show.eventId) ?? null;
-  const soldSeats = Array.from(state.soldSeatsByShow.get(showId) ?? []);
-
-  const now = Date.now();
-  const lockedSet = new Set<string>();
-  for (const lock of state.locks.values()) {
-    if (lock.showId === showId && lock.status === "ACTIVE") {
-      if (new Date(lock.expiresAt).getTime() <= now) {
-        lock.status = "EXPIRED";
-        await releaseSeatLocks(
-          showId,
-          lock.seats.map((s) => s.label),
-          lock.sessionId
-        );
-      } else {
-        for (const s of lock.seats) lockedSet.add(s.label);
-      }
-    }
-  }
+  const event = toCatalogEvent(record!.event);
+  const now = new Date();
+  await prisma.$transaction([
+    prisma.seatLock.updateMany({ where: { showId, status: "ACTIVE", expiresAt: { lte: now } }, data: { status: "EXPIRED" } }),
+    prisma.seatReservation.deleteMany({ where: { showId, paid: false, expiresAt: { lte: now } } }),
+  ]);
+  const reservations = await prisma.seatReservation.findMany({ where: { showId } });
+  const soldSeats = reservations.filter((r) => r.paid).map((r) => r.seatLabel);
+  const lockedSeats = reservations.filter((r) => !r.paid && r.expiresAt && r.expiresAt > now).map((r) => r.seatLabel);
 
   return {
     show,
     event,
     soldSeats,
-    lockedSeats: Array.from(lockedSet),
+    lockedSeats,
     blockedSeats: show.blockedSeats ?? [],
     unallocatedSeats: show.unallocatedSeats ?? [],
   };
@@ -605,11 +585,11 @@ export async function createSeatLock(params: {
     return { ok: false, error: "Select between 1 and 6 seats." };
   }
 
-  const state = getRuntimeState();
-  const show = state.shows.find((s) => s.id === showId && s.published);
+  const data = await getShowWithSeats(showId);
+  const show = data.show;
   if (!show) return { ok: false, error: "Show not found or not published." };
 
-  const sold = state.soldSeatsByShow.get(showId) ?? new Set<string>();
+  const sold = new Set(data.soldSeats);
   const blocked = new Set(show.blockedSeats ?? []);
   const unallocated = new Set(show.unallocatedSeats ?? []);
   for (const label of seatLabels) {
@@ -625,19 +605,6 @@ export async function createSeatLock(params: {
     }
   }
 
-  const lockRes = await acquireSeatLocks(
-    showId,
-    seatLabels,
-    sessionId,
-    SEAT_LOCK_TTL_SECONDS
-  );
-  if (!lockRes.ok) {
-    return {
-      ok: false,
-      error: `This seat was just reserved by another customer. Please select another seat. (${lockRes.conflictSeat})`,
-    };
-  }
-
   const seats = seatLabels.map((label) => {
     const def = show.seatMap.find((s) => s.label === label)!;
     const price = getSeatPrice(def.tier, {
@@ -651,57 +618,39 @@ export async function createSeatLock(params: {
   });
 
   const subtotal = seats.reduce((acc, s) => acc + s.price, 0);
-  const convenienceFee = Math.round(subtotal * 0.05);
-  const taxAmount = Math.round(convenienceFee * 0.18);
-  const grandTotal = subtotal + convenienceFee + taxAmount;
-
-  const lock: RuntimeLock = {
-    id: `lock_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    showId,
-    userId,
-    sessionId,
-    seats,
-    totalAmount: subtotal,
-    convenienceFee,
-    taxAmount,
-    grandTotal,
-    expiresAt: new Date(Date.now() + SEAT_LOCK_TTL_SECONDS * 1000).toISOString(),
-    status: "ACTIVE",
-  };
-
-  state.locks.set(lock.id, lock);
-  return { ok: true, lock };
+  const expiresAt = new Date(Date.now() + SEAT_LOCK_TTL_SECONDS * 1000);
+  try {
+    const lock = await prisma.$transaction(async (tx) => {
+      await tx.seatReservation.deleteMany({ where: { showId, paid: false, expiresAt: { lte: new Date() } } });
+      const created = await tx.seatLock.create({ data: { showId, userId, sessionId, seatsJson: seats, totalAmount: subtotal, expiresAt } });
+      await tx.seatReservation.createMany({ data: seats.map((seat) => ({ showId, seatLabel: seat.label, lockId: created.id, expiresAt })), skipDuplicates: false });
+      return tx.seatLock.findUniqueOrThrow({ where: { id: created.id }, include: { attendees: true } });
+    });
+    return { ok: true, lock: toRuntimeLock(lock) };
+  } catch (error: unknown) {
+    const code = (error as { code?: string }).code;
+    if (code === "P2002") return { ok: false, error: "One or more seats were just reserved by another customer. Please choose different seats." };
+    throw error;
+  }
 }
 
 export async function getLockById(lockId: string): Promise<RuntimeLock | null> {
-  const state = getRuntimeState();
-  const lock = state.locks.get(lockId) ?? null;
+  const record = await prisma.seatLock.findUnique({ where: { id: lockId }, include: { attendees: true } });
+  const lock = record ? toRuntimeLock(record) : null;
   if (!lock) return null;
 
   if (
     lock.status === "ACTIVE" &&
     new Date(lock.expiresAt).getTime() <= Date.now()
   ) {
+    await prisma.$transaction([prisma.seatLock.update({ where: { id: lock.id }, data: { status: "EXPIRED" } }), prisma.seatReservation.deleteMany({ where: { lockId, paid: false } })]);
     lock.status = "EXPIRED";
-    await releaseSeatLocks(
-      lock.showId,
-      lock.seats.map((s) => s.label),
-      lock.sessionId
-    );
   }
   return lock;
 }
 
 export async function releaseLockById(lockId: string): Promise<void> {
-  const state = getRuntimeState();
-  const lock = state.locks.get(lockId);
-  if (!lock || lock.status !== "ACTIVE") return;
-  lock.status = "RELEASED";
-  await releaseSeatLocks(
-    lock.showId,
-    lock.seats.map((s) => s.label),
-    lock.sessionId
-  );
+  await prisma.$transaction([prisma.seatLock.updateMany({ where: { id: lockId, status: "ACTIVE" }, data: { status: "RELEASED" } }), prisma.seatReservation.deleteMany({ where: { lockId, paid: false } })]);
 }
 
 export async function saveLockAttendees(params: {
@@ -748,12 +697,13 @@ export async function saveLockAttendees(params: {
     bySeat[item.seatLabel] = normalized;
   }
 
-  lock.purchaserName = normalizeAttendeeName(params.purchaserName);
-  lock.purchaserPhone = params.purchaserPhone.trim();
-  lock.purchaserEmail = params.purchaserEmail?.trim() || undefined;
-  lock.attendeesBySeat = bySeat;
-
-  return { ok: true, lock };
+  const saved = await prisma.$transaction(async (tx) => {
+    await tx.seatLock.update({ where: { id: lock.id }, data: { purchaserName: normalizeAttendeeName(params.purchaserName), purchaserPhone: params.purchaserPhone.trim(), purchaserEmail: params.purchaserEmail?.trim() || null } });
+    await tx.reservationAttendee.deleteMany({ where: { lockId: lock.id } });
+    await tx.reservationAttendee.createMany({ data: Object.entries(bySeat).map(([seatLabel, attendeeName]) => ({ lockId: lock.id, seatLabel, attendeeName, seatTier: lock.seats.find((seat) => seat.label === seatLabel)?.tier ?? "STANDARD" })) });
+    return tx.seatLock.findUniqueOrThrow({ where: { id: lock.id }, include: { attendees: true } });
+  });
+  return { ok: true, lock: toRuntimeLock(saved) };
 }
 
 export async function createOrGetPendingBooking(params: {
@@ -761,39 +711,10 @@ export async function createOrGetPendingBooking(params: {
   userId: string;
   razorpayOrderId: string;
 }): Promise<RuntimeBooking | null> {
-  const state = getRuntimeState();
   const lock = await getLockById(params.lockId);
   if (!lock || lock.status !== "ACTIVE") return null;
-
-  const existing = Array.from(state.bookings.values()).find(
-    (b) => b.lockId === params.lockId
-  );
-  if (existing) {
-    existing.purchaserName = lock.purchaserName ?? existing.purchaserName;
-    existing.purchaserPhone = lock.purchaserPhone ?? existing.purchaserPhone;
-    existing.purchaserEmail = lock.purchaserEmail ?? existing.purchaserEmail;
-    return existing;
-  }
-
-  const booking: RuntimeBooking = {
-    id: `bkg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    bookingCode: generateBookingCode(),
-    userId: params.userId,
-    showId: lock.showId,
-    lockId: lock.id,
-    purchaserName: lock.purchaserName,
-    purchaserPhone: lock.purchaserPhone,
-    purchaserEmail: lock.purchaserEmail,
-    razorpayOrderId: params.razorpayOrderId,
-    razorpayPaymentId: null,
-    amount: lock.grandTotal,
-    currency: "INR",
-    status: "PENDING",
-    createdAt: new Date().toISOString(),
-  };
-
-  state.bookings.set(booking.id, booking);
-  return booking;
+  const booking = await prisma.booking.upsert({ where: { lockId: lock.id }, update: { purchaserName: lock.purchaserName, purchaserPhone: lock.purchaserPhone, purchaserEmail: lock.purchaserEmail }, create: { bookingCode: generateBookingCode(), userId: params.userId, showId: lock.showId, lockId: lock.id, purchaserName: lock.purchaserName, purchaserPhone: lock.purchaserPhone, purchaserEmail: lock.purchaserEmail, razorpayOrderId: params.razorpayOrderId, amount: lock.grandTotal } });
+  return { id: booking.id, bookingCode: booking.bookingCode, userId: booking.userId, showId: booking.showId, lockId: booking.lockId!, purchaserName: booking.purchaserName ?? undefined, purchaserPhone: booking.purchaserPhone ?? undefined, purchaserEmail: booking.purchaserEmail ?? undefined, razorpayOrderId: booking.razorpayOrderId!, razorpayPaymentId: booking.razorpayPaymentId, amount: booking.amount, currency: booking.currency, status: booking.status, createdAt: booking.createdAt.toISOString() };
 }
 
 export async function confirmBookingAndIssueTickets(params: {
@@ -807,144 +728,33 @@ export async function confirmBookingAndIssueTickets(params: {
   groupPass?: RuntimeGroupPass | null;
   error?: string;
 }> {
-  const state = getRuntimeState();
-  const booking = Array.from(state.bookings.values()).find(
-    (b) => b.razorpayOrderId === params.razorpayOrderId
-  );
-  if (!booking) return { ok: false, error: "Booking order not found." };
-
-  if (booking.status === "PAID") {
-    const existingTickets = Array.from(state.tickets.values()).filter(
-      (t) => t.bookingId === booking.id
-    );
-    const existingGroupPass = state.groupPasses.get(booking.id) ?? null;
-    return {
-      ok: true,
-      booking,
-      tickets: existingTickets,
-      groupPass: existingGroupPass,
-    };
-  }
-
-  const lock = state.locks.get(booking.lockId);
-  if (!lock) return { ok: false, error: "Seat lock not found." };
-
-  const show = state.shows.find((s) => s.id === booking.showId);
-  const event = show
-    ? state.events.find((e) => e.id === show.eventId)
-    : undefined;
-
-  if (!show || !event) {
-    return { ok: false, error: "Show or event metadata missing." };
-  }
-
-  let sold = state.soldSeatsByShow.get(show.id);
-  if (!sold) {
-    sold = new Set<string>();
-    state.soldSeatsByShow.set(show.id, sold);
-  }
-  for (const s of lock.seats) {
-    if (sold.has(s.label)) {
-      return { ok: false, error: `Seat ${s.label} was already sold.` };
+  const outcome = await prisma.$transaction(async (tx) => {
+    const booking = await tx.booking.findUnique({ where: { razorpayOrderId: params.razorpayOrderId }, include: { lock: { include: { attendees: true } }, show: { include: { event: true, screen: { include: { venue: true } } } }, tickets: true } });
+    if (!booking || !booking.lock) return { error: "Booking order not found." } as const;
+    if (booking.status === "PAID") return { booking, tickets: booking.tickets, existing: true } as const;
+    if (booking.lock.status !== "ACTIVE" || booking.lock.expiresAt <= new Date()) return { error: "Seat reservation expired." } as const;
+    const seats = booking.lock.seatsJson as RuntimeLock["seats"];
+    if (booking.lock.attendees.length !== seats.length) return { error: "Attendee information is incomplete." } as const;
+    const reservations = await tx.seatReservation.findMany({ where: { lockId: booking.lock.id } });
+    if (reservations.length !== seats.length || reservations.some((r) => r.paid)) return { error: "Seat reservation is no longer valid." } as const;
+    await tx.seatReservation.updateMany({ where: { lockId: booking.lock.id }, data: { paid: true, expiresAt: null } });
+    await tx.seatLock.update({ where: { id: booking.lock.id }, data: { status: "CONVERTED" } });
+    const paidBooking = await tx.booking.update({ where: { id: booking.id }, data: { status: "PAID", razorpayPaymentId: params.razorpayPaymentId } });
+    const issued = [];
+    for (const seat of seats) {
+      const credential = generateOpaqueAdmissionToken("prod", "INDIVIDUAL");
+      const holderName = booking.lock.attendees.find((a) => a.seatLabel === seat.label)?.attendeeName ?? params.holderName;
+      issued.push(await tx.ticket.create({ data: { ticketCode: generateTicketCode(), bookingId: booking.id, showId: booking.showId, userId: booking.userId, seatLabel: seat.label, tier: seat.tier, price: seat.price, holderName, qrPayload: credential.token, qrSignature: credential.signature, admissionTokenHash: credential.tokenHash, nonce: generateNonce() } }));
     }
-  }
-  for (const s of lock.seats) {
-    sold.add(s.label);
-  }
-
-  lock.status = "CONVERTED";
-  booking.status = "PAID";
-  booking.razorpayPaymentId = params.razorpayPaymentId;
-  booking.purchaserName = lock.purchaserName ?? booking.purchaserName;
-  booking.purchaserPhone = lock.purchaserPhone ?? booking.purchaserPhone;
-  booking.purchaserEmail = lock.purchaserEmail ?? booking.purchaserEmail;
-
-  const existingShowTicketCount = Array.from(state.tickets.values()).filter(
-    (t) => t.showId === show.id
-  ).length;
-
-  const issuedTickets: RuntimeTicket[] = [];
-  const envType = show.isDemoInventory ? "dev" : "prod";
-  for (let i = 0; i < lock.seats.length; i++) {
-    const seat = lock.seats[i];
-    const tid = `tkt_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`;
-    const ticketCode = generateTicketCode();
-    const nonce = generateNonce();
-    const { token, tokenHash, signature } = generateOpaqueAdmissionToken(
-      envType,
-      "INDIVIDUAL"
-    );
-
-    // Keep legacy signTicketPayload available if ever needed, but primary QR uses compact opaque JC2 token
-    const seatAttendeeName =
-      lock.attendeesBySeat?.[seat.label] ||
-      booking.purchaserName ||
-      params.holderName;
-
-    const ticket: RuntimeTicket = {
-      id: tid,
-      ticketCode,
-      serialNumber: existingShowTicketCount + i + 1,
-      bookingId: booking.id,
-      bookingCode: booking.bookingCode,
-      showId: show.id,
-      userId: booking.userId,
-      holderName: normalizeAttendeeName(seatAttendeeName),
-      eventTitle: event.title,
-      venueName: show.venueName,
-      screenName: show.screenName,
-      showTime: show.startTime,
-      seatLabel: seat.label,
-      tier: seat.tier,
-      price: seat.price,
-      qrPayload: token,
-      qrSignature: signature,
-      admissionTokenHash: tokenHash,
-      nonce,
-      status: "VALID",
-      isTestTicket: Boolean(show.isDemoInventory),
-      usedAt: null,
-      usedGate: null,
-      scannedBy: null,
-      nameCorrections: [],
-      createdAt: new Date().toISOString(),
-    };
-
-    state.tickets.set(ticket.id, ticket);
-    state.ticketsByTokenHash.set(tokenHash, ticket.id);
-    issuedTickets.push(ticket);
-  }
-
-  // Dual-Pass Engine: Issue 1 Group QR Pass referencing the exact same N underlying tickets
-  const groupCred = generateOpaqueAdmissionToken(envType, "GROUP");
-  const groupPass: RuntimeGroupPass = {
-    id: `grp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    bookingId: booking.id,
-    bookingCode: booking.bookingCode,
-    showId: show.id,
-    qrPayload: groupCred.token,
-    tokenHash: groupCred.tokenHash,
-    isTestTicket: Boolean(show.isDemoInventory),
-    revokedAt: null,
-    revokedReason: null,
-    createdAt: new Date().toISOString(),
-  };
-  state.groupPasses.set(booking.id, groupPass);
-  state.groupPassByTokenHash.set(groupCred.tokenHash, booking.id);
-
-  // Keep signTicketPayload imported cleanly if used elsewhere
-  void signTicketPayload;
-
-  await releaseSeatLocks(
-    show.id,
-    lock.seats.map((s) => s.label),
-    lock.sessionId
-  );
-
-  // Trigger idempotent WhatsApp delivery (never invalidates paid booking if unconfigured/failed)
-  void dispatchBookingWhatsAppNotification(booking.id, "TICKET_PACKAGE");
-
-  return { ok: true, booking, tickets: issuedTickets, groupPass };
+    const group = generateOpaqueAdmissionToken("prod", "GROUP");
+    const groupPass = await tx.ticketCredential.create({ data: { bookingId: booking.id, credentialType: "GROUP", tokenHash: group.tokenHash, qrPayload: group.token } });
+    return { booking: paidBooking, tickets: issued, groupPass, show: booking.show } as const;
+  });
+  if ("error" in outcome) return { ok: false, error: outcome.error };
+  const booking = outcome.booking;
+  const runtimeBooking: RuntimeBooking = { id: booking.id, bookingCode: booking.bookingCode, userId: booking.userId, showId: booking.showId, lockId: booking.lockId!, purchaserName: booking.purchaserName ?? undefined, purchaserPhone: booking.purchaserPhone ?? undefined, purchaserEmail: booking.purchaserEmail ?? undefined, razorpayOrderId: booking.razorpayOrderId!, razorpayPaymentId: booking.razorpayPaymentId, amount: booking.amount, currency: booking.currency, status: booking.status, createdAt: booking.createdAt.toISOString() };
+  const tickets = outcome.tickets.map((t) => ({ id: t.id, ticketCode: t.ticketCode, bookingId: t.bookingId, bookingCode: booking.bookingCode, showId: t.showId, userId: t.userId, holderName: t.holderName ?? params.holderName, eventTitle: "", venueName: "", screenName: "", showTime: "", seatLabel: t.seatLabel, tier: t.tier, price: t.price, qrPayload: t.qrPayload, qrSignature: t.qrSignature, admissionTokenHash: t.admissionTokenHash ?? undefined, nonce: t.nonce, status: t.status, usedAt: t.usedAt?.toISOString() ?? null, scannedBy: t.scannedBy, createdAt: t.createdAt.toISOString() }));
+  return { ok: true, booking: runtimeBooking, tickets, groupPass: null };
 }
 
 export async function getBookingWithTickets(bookingId: string): Promise<{

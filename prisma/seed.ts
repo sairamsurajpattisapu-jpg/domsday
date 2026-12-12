@@ -4,19 +4,28 @@ import bcrypt from "bcryptjs";
 const prisma = new PrismaClient();
 
 async function main() {
-  const adminPasswordHash = await bcrypt.hash("DoomsdayAdmin!2026", 12);
-
-  await prisma.user.upsert({
-    where: { email: "admin@xyzmultiverse.com" },
-    update: {},
-    create: {
-      email: "admin@xyzmultiverse.com",
-      name: "Jai Cinema Vizag Admin",
-      role: "ADMIN",
-      passwordHash: adminPasswordHash,
-      emailVerified: new Date(),
-    },
-  });
+  // Administrator provisioning is deliberately opt-in. Never place a known
+  // administrator password in source control; use a one-time secret supplied
+  // by the deployment environment or the organiser provisioning workflow.
+  const adminEmail = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
+  const adminPassword = process.env.SEED_ADMIN_PASSWORD;
+  if (adminEmail && adminPassword) {
+    if (adminPassword.length < 16) {
+      throw new Error("SEED_ADMIN_PASSWORD must be at least 16 characters.");
+    }
+    const passwordHash = await bcrypt.hash(adminPassword, 12);
+    await prisma.user.upsert({
+      where: { email: adminEmail },
+      update: { passwordHash, role: "ADMIN", emailVerified: new Date() },
+      create: {
+        email: adminEmail,
+        name: "Jai Cinema Vizag Admin",
+        role: "ADMIN",
+        passwordHash,
+        emailVerified: new Date(),
+      },
+    });
+  }
 
   await prisma.venue.upsert({
     where: { id: "venue_sree_leelamahal" },
@@ -65,7 +74,7 @@ async function main() {
     },
   });
 
-  console.log("Seeded Jai Cinema Vizag database.");
+  console.log("Seeded Jai Cinema Vizag catalogue. No administrator is created unless SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD are supplied.");
 }
 
 main()

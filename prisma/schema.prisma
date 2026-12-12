@@ -164,6 +164,10 @@ model Show {
   vipPrice      Int
   reclinerPrice Int
   status        ShowStatus @default(SCHEDULED)
+  /// A scheduled show is not customer-visible until an organiser publishes it.
+  published     Boolean    @default(false)
+  bookingOpenAt DateTime?
+  bookingCloseAt DateTime?
   createdAt     DateTime   @default(now())
 
   event     Event      @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -171,8 +175,28 @@ model Show {
   seatLocks SeatLock[]
   bookings  Booking[]
   tickets   Ticket[]
+  reservations SeatReservation[]
 
   @@index([eventId, startTime])
+}
+
+/// One row per held or sold seat. The composite unique key is the final
+/// database-level protection against double selling across serverless instances.
+model SeatReservation {
+  id        String     @id @default(cuid())
+  showId    String
+  seatLabel String
+  lockId    String?
+  expiresAt DateTime?
+  paid      Boolean    @default(false)
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  show Show @relation(fields: [showId], references: [id], onDelete: Cascade)
+
+  @@unique([showId, seatLabel])
+  @@index([showId, paid, expiresAt])
+  @@index([lockId])
 }
 
 model SeatLock {

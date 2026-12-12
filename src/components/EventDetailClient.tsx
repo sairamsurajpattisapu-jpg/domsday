@@ -314,6 +314,9 @@ export function EventDetailClient({
                   Showtime and seat availability will appear here once ticket
                   sales open.
                 </p>
+                <Link href="/demo" className="mt-4 inline-block text-xs font-semibold text-[#00B86B] underline">
+                  Explore the safe interactive demo
+                </Link>
               </div>
             ) : (
               <div className="mt-6 space-y-3">
