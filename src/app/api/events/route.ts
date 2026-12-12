@@ -1,7 +1,8 @@
+import { withDatabase } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { listEvents, listPromotions } from "@/lib/store";
 
-export async function GET(req: NextRequest) {
+export const GET = withDatabase(async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const events = await listEvents({
     status: sp.get("status") || undefined,
@@ -14,4 +15,4 @@ export async function GET(req: NextRequest) {
   });
   const promotions = await listPromotions();
   return NextResponse.json({ events, promotions });
-}
+});

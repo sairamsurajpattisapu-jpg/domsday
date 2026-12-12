@@ -1,3 +1,4 @@
+import { databaseUnavailable, unavailableResponse } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { CheckoutAttendeesPayloadSchema } from "@/lib/attendee-validation";
 import { saveLockAttendees } from "@/lib/store";
@@ -31,7 +32,8 @@ export async function PUT(
     }
 
     return NextResponse.json({ ok: true, lock: result.lock });
-  } catch {
+  } catch (error) {
+    if (databaseUnavailable(error)) return unavailableResponse();
     return NextResponse.json(
       { error: "Failed to save attendee details." },
       { status: 500 }

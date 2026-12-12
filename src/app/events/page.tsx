@@ -1,5 +1,6 @@
 "use client";
 
+import { DemoNotice } from "@/components/DemoNotice";
 import { useEffect, useState } from "react";
 import { Search, SlidersHorizontal, MapPin } from "lucide-react";
 import type { CatalogEvent } from "@/lib/store";
@@ -9,6 +10,7 @@ import { useCity } from "@/components/Providers";
 export default function EventsListingPage() {
   const { city, setCity } = useCity();
   const [events, setEvents] = useState<CatalogEvent[]>([]);
+  const [offline, setOffline] = useState(false);
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState("");
   const [language, setLanguage] = useState("ALL");
@@ -29,6 +31,7 @@ export default function EventsListingPage() {
       const res = await fetch(`/api/events?${params.toString()}`, {
         signal: controller.signal,
       });
+      setOffline(res.status === 503);
       if (res.ok) {
         const data = await res.json();
         setEvents(data.events || []);
@@ -130,7 +133,7 @@ export default function EventsListingPage() {
             />
           ))}
         </div>
-      ) : events.length === 0 ? (
+      ) : offline ? <DemoNotice /> : events.length === 0 ? (
         <div className="surface-card rounded-xl p-12 text-center text-sm text-[#A3A3A3]">
           No published movies or events match your current filters.
         </div>

@@ -1,7 +1,8 @@
+import { withDatabase } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { getEventBySlug } from "@/lib/store";
 
-export async function GET(
+export const GET = withDatabase(async function GET(
   _req: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
@@ -11,4 +12,4 @@ export async function GET(
     return NextResponse.json({ error: "Event not found." }, { status: 404 });
   }
   return NextResponse.json(data);
-}
+});

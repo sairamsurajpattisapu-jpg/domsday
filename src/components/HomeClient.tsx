@@ -7,11 +7,13 @@ import { EventCard } from "@/components/EventCard";
 import { BRAND_CONFIG } from "@/config/brand";
 
 export function HomeClient({
+  preview,
   featured,
   featuredShowId,
   nowShowing,
   comingSoon,
 }: {
+  preview?: boolean;
   featured: CatalogEvent | null;
   featuredShowId?: string | null;
   nowShowing: CatalogEvent[];
@@ -94,13 +96,13 @@ export function HomeClient({
               <div className="mt-8 flex flex-wrap items-center gap-3">
                 <Link
                   href={
-                    featuredShowId
+                    preview ? "/demo" : featuredShowId
                       ? `/shows/${featuredShowId}/seats`
                       : `/events/${featured.slug}`
                   }
                   className="btn-primary inline-flex items-center gap-2 rounded-lg px-6 py-3 text-sm"
                 >
-                  Book Tickets
+                  {preview ? "Try demo" : "Book Tickets"}
                   <ArrowRight className="h-4 w-4" />
                 </Link>
                 <Link

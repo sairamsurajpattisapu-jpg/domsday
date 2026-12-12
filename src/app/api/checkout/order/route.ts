@@ -1,3 +1,4 @@
+import { databaseUnavailable, unavailableResponse } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
@@ -167,7 +168,8 @@ export async function POST(req: NextRequest) {
       simulationMode: !isRazorpayConfigured(),
       devTestMode: isDemoShow && process.env.NODE_ENV !== "production",
     });
-  } catch {
+  } catch (error) {
+    if (databaseUnavailable(error)) return unavailableResponse();
     return NextResponse.json(
       { error: "Failed to create Razorpay order." },
       { status: 500 }

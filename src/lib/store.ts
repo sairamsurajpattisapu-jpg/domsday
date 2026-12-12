@@ -274,6 +274,14 @@ const INITIAL_EVENTS: CatalogEvent[] = [
   },
 ];
 
+export const previewEvent: CatalogEvent = {
+  ...INITIAL_EVENTS[0],
+  id: "preview-only",
+  status: "COMING_SOON",
+  subtitle: "DEMO — NOT VALID FOR ENTRY",
+  fanShowMeta: { ...INITIAL_EVENTS[0].fanShowMeta!, availabilityLabel: "Sample show · Demo only" },
+};
+
 const DEV_DEMO_SHOWS: CatalogShow[] = isDevBookingEnabled
   ? [
       {

@@ -1,3 +1,4 @@
+import { withDatabase } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import {
@@ -22,16 +23,16 @@ async function requireAdmin() {
   return session;
 }
 
-export async function GET() {
+export const GET = withDatabase(async function GET() {
   const session = await requireAdmin();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 403 });
   }
   const shows = await listAllShows(false);
   return NextResponse.json({ shows });
-}
+});
 
-export async function POST(req: NextRequest) {
+export const POST = withDatabase(async function POST(req: NextRequest) {
   const session = await requireAdmin();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 403 });
@@ -81,9 +82,9 @@ export async function POST(req: NextRequest) {
 
   const saved = await upsertAdminShow(show);
   return NextResponse.json({ show: saved });
-}
+});
 
-export async function DELETE(req: NextRequest) {
+export const DELETE = withDatabase(async function DELETE(req: NextRequest) {
   const session = await requireAdmin();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 403 });
@@ -94,4 +95,4 @@ export async function DELETE(req: NextRequest) {
   }
   const ok = await deleteAdminShow(id);
   return NextResponse.json({ ok });
-}
+});

@@ -1,3 +1,4 @@
+import { databaseUnavailable, unavailableResponse } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { verifyRazorpayWebhookSignature } from "@/lib/razorpay";
 import { confirmBookingAndIssueTickets } from "@/lib/store";
@@ -26,7 +27,8 @@ export async function POST(req: NextRequest) {
       }
     }
     return NextResponse.json({ received: true });
-  } catch {
+  } catch (error) {
+    if (databaseUnavailable(error)) return unavailableResponse();
     return NextResponse.json({ error: "Malformed webhook." }, { status: 400 });
   }
 }

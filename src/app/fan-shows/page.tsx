@@ -1,3 +1,6 @@
+import { readCatalog } from "@/lib/availability";
+import { DemoNotice } from "@/components/DemoNotice";
+import { previewEvent } from "@/lib/store";
 import Link from "next/link";
 import { listEvents } from "@/lib/store";
 import { Calendar, Clock, MapPin } from "lucide-react";
@@ -5,10 +8,12 @@ import { Calendar, Clock, MapPin } from "lucide-react";
 export const dynamic = "force-dynamic";
 
 export default async function FanShowsPage() {
-  const fanShows = await listEvents({ fanShowsOnly: true });
+  const live = await readCatalog(() => listEvents({ fanShowsOnly: true }));
+  const fanShows = live ?? [previewEvent];
 
   return (
     <div className="mx-auto max-w-[1360px] px-4 py-12 sm:px-6">
+      {!live && <DemoNotice />}
       <div className="mb-10 border-b border-[#292929] pb-6">
         <p className="text-xs font-medium uppercase tracking-wider text-[#00B86B]">
           Jai Cinema Vizag

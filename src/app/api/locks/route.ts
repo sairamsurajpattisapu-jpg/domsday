@@ -1,3 +1,4 @@
+import { databaseUnavailable, unavailableResponse } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
@@ -43,7 +44,8 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ lock: res.lock });
-  } catch {
+  } catch (error) {
+    if (databaseUnavailable(error)) return unavailableResponse();
     return NextResponse.json(
       { error: "Failed to lock seats." },
       { status: 500 }

@@ -1,3 +1,4 @@
+import { databaseUnavailable, unavailableResponse } from "@/lib/availability";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
@@ -58,7 +59,8 @@ export async function POST(req: NextRequest) {
       booking: result.booking,
       tickets: result.tickets,
     });
-  } catch {
+  } catch (error) {
+    if (databaseUnavailable(error)) return unavailableResponse();
     return NextResponse.json(
       { error: "Payment verification error." },
       { status: 500 }
