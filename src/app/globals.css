@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+:root {
+  --bg-primary: #080a09;
+  --bg-secondary: #101311;
+  --surface: #171b18;
+  --elevated-surface: #202421;
+  --text-primary: #f5f5f2;
+  --text-secondary: #b0b8b2;
+  --text-muted: #858d87;
+  --metallic-silver: #c9cfcc;
+  --border-subtle: #262c28;
+  --accent: #39c878;
+  --accent-deep: #153d29;
+  --accent-hover: #2eb86b;
+  --held-amber: #c99b54;
+  --sold-seat: #303632;
+}
+
+@theme inline {
+  --color-background: var(--bg-primary);
+  --color-foreground: var(--text-primary);
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Instrument Serif", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  overflow-x: hidden;
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Neutral elevated cinema surface */
+.surface-card {
+  background-color: #171717;
+  border: 1px solid #292929;
+}
+
+.surface-card-hover {
+  background-color: #171717;
+  border: 1px solid #292929;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.surface-card-hover:hover {
+  background-color: #1c1c1c;
+  border-color: #3a3a3a;
+}
+
+/* Restrained primary CTA */
+.btn-primary {
+  background-color: #00b86b;
+  color: #090909;
+  font-weight: 600;
+  transition: background-color 0.15s ease;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: #009b59;
+}
+
+.btn-secondary {
+  background-color: #171717;
+  color: #f5f5f5;
+  border: 1px solid #292929;
+  font-weight: 500;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: #202020;
+  border-color: #3f3f46;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #090909;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #292929;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #404040;
+}
